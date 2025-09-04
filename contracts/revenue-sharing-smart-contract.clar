@@ -7,6 +7,9 @@
 (define-constant ERR_UNAUTHORIZED (err u105))
 (define-constant ERR_NO_BENEFICIARIES (err u106))
 (define-constant ERR_INVALID_AMOUNT (err u107))
+(define-constant ERR_ESCROW_LOCKED (err u108))
+(define-constant ERR_ESCROW_EXPIRED (err u109))
+(define-constant ERR_CONDITIONS_NOT_MET (err u110))
 
 (define-map artists
     { artist: principal }
@@ -53,8 +56,24 @@
     }
 )
 
+(define-map escrow-agreements
+    { escrow-id: uint }
+    {
+        payer: principal,
+        payee: principal,
+        amount: uint,
+        release_condition: uint,
+        expiry_block: uint,
+        payer_approved: bool,
+        payee_approved: bool,
+        active: bool,
+        created_at: uint
+    }
+)
+
 (define-data-var next-pool-id uint u1)
 (define-data-var next-contract-id uint u1)
+(define-data-var next-escrow-id uint u1)
 (define-data-var platform-fee uint u250)
 
 (define-read-only (get-artist-info (artist principal))
@@ -75,6 +94,10 @@
 
 (define-read-only (get-platform-fee)
     (var-get platform-fee)
+)
+
+(define-read-only (get-escrow-agreement (escrow-id uint))
+    (map-get? escrow-agreements { escrow-id: escrow-id })
 )
 
 (define-public (register-artist (revenue-share uint))
@@ -313,6 +336,124 @@
         (asserts! (<= new-fee u1000) ERR_INVALID_PERCENTAGE)
         (var-set platform-fee new-fee)
         (ok true)
+    )
+)
+
+(define-public (create-escrow (payee principal) (amount uint) (release-condition uint) (duration-blocks uint))
+    (let
+        (
+            (escrow-id (var-get next-escrow-id))
+            (payer tx-sender)
+            (expiry-block (+ stacks-block-height duration-blocks))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= release-condition u2) ERR_INVALID_PERCENTAGE)
+        (asserts! (not (is-eq payer payee)) ERR_INVALID_PERCENTAGE)
+        
+        (try! (stx-transfer? amount payer (as-contract tx-sender)))
+        
+        (map-set escrow-agreements
+            { escrow-id: escrow-id }
+            {
+                payer: payer,
+                payee: payee,
+                amount: amount,
+                release_condition: release-condition,
+                expiry_block: expiry-block,
+                payer_approved: false,
+                payee_approved: false,
+                active: true,
+                created_at: stacks-block-height
+            }
+        )
+        
+        (var-set next-escrow-id (+ escrow-id u1))
+        (ok escrow-id)
+    )
+)
+
+(define-public (approve-escrow-release (escrow-id uint))
+    (let
+        (
+            (escrow-info (unwrap! (map-get? escrow-agreements { escrow-id: escrow-id }) ERR_NOT_FOUND))
+            (caller tx-sender)
+        )
+        (asserts! (get active escrow-info) ERR_NOT_FOUND)
+        (asserts! (< stacks-block-height (get expiry_block escrow-info)) ERR_ESCROW_EXPIRED)
+        (asserts! (or (is-eq caller (get payer escrow-info)) (is-eq caller (get payee escrow-info))) ERR_UNAUTHORIZED)
+        
+        (if (is-eq caller (get payer escrow-info))
+            (map-set escrow-agreements
+                { escrow-id: escrow-id }
+                (merge escrow-info { payer_approved: true })
+            )
+            (map-set escrow-agreements
+                { escrow-id: escrow-id }
+                (merge escrow-info { payee_approved: true })
+            )
+        )
+        
+        (ok true)
+    )
+)
+
+(define-public (release-escrow-funds (escrow-id uint))
+    (let
+        (
+            (escrow-info (unwrap! (map-get? escrow-agreements { escrow-id: escrow-id }) ERR_NOT_FOUND))
+            (caller tx-sender)
+            (current-block stacks-block-height)
+            (release-condition (get release_condition escrow-info))
+        )
+        (asserts! (get active escrow-info) ERR_NOT_FOUND)
+        (asserts! (or (is-eq caller (get payer escrow-info)) (is-eq caller (get payee escrow-info))) ERR_UNAUTHORIZED)
+        
+        (let
+            (
+                (can-release
+                    (if (is-eq release-condition u0)
+                        (>= current-block (get expiry_block escrow-info))
+                        (if (is-eq release-condition u1)
+                            (get payer_approved escrow-info)
+                            (and (get payer_approved escrow-info) (get payee_approved escrow-info))
+                        )
+                    )
+                )
+            )
+            (asserts! can-release ERR_CONDITIONS_NOT_MET)
+            
+            (try! (as-contract (stx-transfer? (get amount escrow-info) tx-sender (get payee escrow-info))))
+            
+            (map-set escrow-agreements
+                { escrow-id: escrow-id }
+                (merge escrow-info { active: false })
+            )
+            
+            (ok (get amount escrow-info))
+        )
+    )
+)
+
+(define-public (cancel-escrow (escrow-id uint))
+    (let
+        (
+            (escrow-info (unwrap! (map-get? escrow-agreements { escrow-id: escrow-id }) ERR_NOT_FOUND))
+            (caller tx-sender)
+            (current-block stacks-block-height)
+        )
+        (asserts! (get active escrow-info) ERR_NOT_FOUND)
+        (asserts! (is-eq caller (get payer escrow-info)) ERR_UNAUTHORIZED)
+        (asserts! (>= current-block (get expiry_block escrow-info)) ERR_ESCROW_LOCKED)
+        (asserts! (not (get payee_approved escrow-info)) ERR_CONDITIONS_NOT_MET)
+        
+        (try! (as-contract (stx-transfer? (get amount escrow-info) tx-sender (get payer escrow-info))))
+        
+        (map-set escrow-agreements
+            { escrow-id: escrow-id }
+            (merge escrow-info { active: false })
+        )
+        
+        (ok (get amount escrow-info))
     )
 )
 

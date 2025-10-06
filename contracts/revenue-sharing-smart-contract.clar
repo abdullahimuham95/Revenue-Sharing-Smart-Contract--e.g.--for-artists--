@@ -10,6 +10,9 @@
 (define-constant ERR_ESCROW_LOCKED (err u108))
 (define-constant ERR_ESCROW_EXPIRED (err u109))
 (define-constant ERR_CONDITIONS_NOT_MET (err u110))
+(define-constant ERR_VESTING_ACTIVE (err u111))
+(define-constant ERR_CLIFF_NOT_REACHED (err u112))
+(define-constant ERR_NOTHING_TO_CLAIM (err u113))
 
 (define-map artists
     { artist: principal }
@@ -71,9 +74,25 @@
     }
 )
 
+(define-map vesting-schedules
+    { schedule-id: uint }
+    {
+        grantor: principal,
+        beneficiary: principal,
+        total_amount: uint,
+        claimed_amount: uint,
+        start_block: uint,
+        cliff_blocks: uint,
+        vesting_blocks: uint,
+        revoked: bool,
+        created_at: uint
+    }
+)
+
 (define-data-var next-pool-id uint u1)
 (define-data-var next-contract-id uint u1)
 (define-data-var next-escrow-id uint u1)
+(define-data-var next-schedule-id uint u1)
 (define-data-var platform-fee uint u250)
 
 (define-read-only (get-artist-info (artist principal))
@@ -98,6 +117,41 @@
 
 (define-read-only (get-escrow-agreement (escrow-id uint))
     (map-get? escrow-agreements { escrow-id: escrow-id })
+)
+
+(define-read-only (get-vesting-schedule (schedule-id uint))
+    (map-get? vesting-schedules { schedule-id: schedule-id })
+)
+
+(define-read-only (calculate-vested-amount (schedule-id uint))
+    (let
+        (
+            (schedule-info (unwrap! (map-get? vesting-schedules { schedule-id: schedule-id }) ERR_NOT_FOUND))
+            (current-block stacks-block-height)
+            (start-block (get start_block schedule-info))
+            (cliff-blocks (get cliff_blocks schedule-info))
+            (vesting-blocks (get vesting_blocks schedule-info))
+            (total-amount (get total_amount schedule-info))
+            (cliff-end-block (+ start-block cliff-blocks))
+            (vesting-end-block (+ start-block vesting-blocks))
+        )
+        (if (get revoked schedule-info)
+            (ok u0)
+            (if (< current-block cliff-end-block)
+                (ok u0)
+                (if (>= current-block vesting-end-block)
+                    (ok total-amount)
+                    (let
+                        (
+                            (elapsed-blocks (- current-block start-block))
+                            (vested-amount (/ (* total-amount elapsed-blocks) vesting-blocks))
+                        )
+                        (ok vested-amount)
+                    )
+                )
+            )
+        )
+    )
 )
 
 (define-public (register-artist (revenue-share uint))
@@ -454,6 +508,99 @@
         )
         
         (ok (get amount escrow-info))
+    )
+)
+
+(define-public (create-vesting-schedule (beneficiary principal) (total-amount uint) (cliff-blocks uint) (vesting-blocks uint))
+    (let
+        (
+            (schedule-id (var-get next-schedule-id))
+            (grantor tx-sender)
+        )
+        (asserts! (> total-amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (> vesting-blocks u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= cliff-blocks vesting-blocks) ERR_INVALID_PERCENTAGE)
+        (asserts! (not (is-eq grantor beneficiary)) ERR_INVALID_PERCENTAGE)
+        
+        (try! (stx-transfer? total-amount grantor (as-contract tx-sender)))
+        
+        (map-set vesting-schedules
+            { schedule-id: schedule-id }
+            {
+                grantor: grantor,
+                beneficiary: beneficiary,
+                total_amount: total-amount,
+                claimed_amount: u0,
+                start_block: stacks-block-height,
+                cliff_blocks: cliff-blocks,
+                vesting_blocks: vesting-blocks,
+                revoked: false,
+                created_at: stacks-block-height
+            }
+        )
+        
+        (var-set next-schedule-id (+ schedule-id u1))
+        (ok schedule-id)
+    )
+)
+
+(define-public (claim-vested-amount (schedule-id uint))
+    (let
+        (
+            (schedule-info (unwrap! (map-get? vesting-schedules { schedule-id: schedule-id }) ERR_NOT_FOUND))
+            (beneficiary (get beneficiary schedule-info))
+            (vested-amount (unwrap! (calculate-vested-amount schedule-id) ERR_NOT_FOUND))
+            (claimed-amount (get claimed_amount schedule-info))
+            (claimable-amount (- vested-amount claimed-amount))
+        )
+        (asserts! (is-eq tx-sender beneficiary) ERR_UNAUTHORIZED)
+        (asserts! (not (get revoked schedule-info)) ERR_VESTING_ACTIVE)
+        (asserts! (> claimable-amount u0) ERR_NOTHING_TO_CLAIM)
+        (asserts! (>= stacks-block-height (+ (get start_block schedule-info) (get cliff_blocks schedule-info))) ERR_CLIFF_NOT_REACHED)
+        
+        (try! (as-contract (stx-transfer? claimable-amount tx-sender beneficiary)))
+        
+        (map-set vesting-schedules
+            { schedule-id: schedule-id }
+            (merge schedule-info { claimed_amount: vested-amount })
+        )
+        
+        (ok claimable-amount)
+    )
+)
+
+(define-public (revoke-vesting (schedule-id uint))
+    (let
+        (
+            (schedule-info (unwrap! (map-get? vesting-schedules { schedule-id: schedule-id }) ERR_NOT_FOUND))
+            (grantor (get grantor schedule-info))
+            (beneficiary (get beneficiary schedule-info))
+            (vested-amount (unwrap! (calculate-vested-amount schedule-id) ERR_NOT_FOUND))
+            (claimed-amount (get claimed_amount schedule-info))
+            (total-amount (get total_amount schedule-info))
+            (claimable-by-beneficiary (- vested-amount claimed-amount))
+            (unvested-amount (- total-amount vested-amount))
+        )
+        (asserts! (is-eq tx-sender grantor) ERR_UNAUTHORIZED)
+        (asserts! (not (get revoked schedule-info)) ERR_VESTING_ACTIVE)
+        (asserts! (> unvested-amount u0) ERR_NOTHING_TO_CLAIM)
+        
+        (if (> claimable-by-beneficiary u0)
+            (try! (as-contract (stx-transfer? claimable-by-beneficiary tx-sender beneficiary)))
+            true
+        )
+        
+        (try! (as-contract (stx-transfer? unvested-amount tx-sender grantor)))
+        
+        (map-set vesting-schedules
+            { schedule-id: schedule-id }
+            (merge schedule-info { 
+                revoked: true,
+                claimed_amount: vested-amount
+            })
+        )
+        
+        (ok unvested-amount)
     )
 )
 

@@ -610,3 +610,63 @@
         (ok amount)
     )
 )
+
+(define-map operator-approvals
+    { owner: principal, operator: principal }
+    {
+        approved: bool,
+        updated_at: uint
+    }
+)
+
+(define-read-only (is-operator-approved (owner principal) (operator principal))
+    (let
+        (
+            (approval (map-get? operator-approvals { owner: owner, operator: operator }))
+        )
+        (if (is-some approval)
+            (ok (get approved (unwrap! approval ERR_NOT_FOUND)))
+            (ok false)
+        )
+    )
+)
+
+(define-public (set-operator-approval (operator principal) (approved bool))
+    (let
+        (
+            (owner tx-sender)
+        )
+        (map-set operator-approvals
+            { owner: owner, operator: operator }
+            { approved: approved, updated_at: stacks-block-height }
+        )
+        (ok true)
+    )
+)
+
+(define-public (claim-pool-earnings-for (pool-id uint) (artist principal))
+    (let
+        (
+            (caller tx-sender)
+            (approval (map-get? operator-approvals { owner: artist, operator: caller }))
+            (is-approved (if (is-some approval) (get approved (unwrap! approval ERR_NOT_FOUND)) false))
+            (member-info (unwrap! (map-get? pool-members { pool-id: pool-id, artist: artist }) ERR_NOT_FOUND))
+            (pool-info (unwrap! (map-get? revenue-pools { pool-id: pool-id }) ERR_NOT_FOUND))
+            (total-revenue (get total_revenue pool-info))
+            (total-shares (get total_shares pool-info))
+            (artist-share (get share_percentage member-info))
+            (earned-amount (/ (* total-revenue artist-share) total-shares))
+            (already-earned (get total_earned member-info))
+            (claimable-amount (- earned-amount already-earned))
+        )
+        (asserts! (get active pool-info) ERR_NOT_FOUND)
+        (asserts! (or (is-eq caller artist) is-approved) ERR_UNAUTHORIZED)
+        (asserts! (> claimable-amount u0) ERR_INSUFFICIENT_BALANCE)
+        (try! (as-contract (stx-transfer? claimable-amount tx-sender artist)))
+        (map-set pool-members
+            { pool-id: pool-id, artist: artist }
+            (merge member-info { total_earned: earned-amount, available_balance: u0 })
+        )
+        (ok claimable-amount)
+    )
+)

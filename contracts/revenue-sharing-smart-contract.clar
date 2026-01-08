@@ -305,6 +305,27 @@
     )
 )
 
+(define-public (tip-artist (artist principal) (amount uint))
+    (let
+        (
+            (artist-info (unwrap! (map-get? artists { artist: artist }) ERR_NOT_FOUND))
+            (fee (var-get platform-fee))
+            (platform-fee-amount (/ (* amount fee) u10000))
+            (net-amount (- amount platform-fee-amount))
+        )
+        (asserts! (get active artist-info) ERR_NOT_FOUND)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (try! (as-contract (stx-transfer? platform-fee-amount tx-sender CONTRACT_OWNER)))
+        (try! (as-contract (stx-transfer? net-amount tx-sender artist)))
+        (map-set artists
+            { artist: artist }
+            (merge artist-info { total_earned: (+ (get total_earned artist-info) net-amount) })
+        )
+        (ok net-amount)
+    )
+)
+
 (define-public (pay-royalty (contract-id uint))
     (let
         (

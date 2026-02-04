@@ -226,6 +226,31 @@
     )
 )
 
+ (define-public (update-pool-member-share (pool-id uint) (artist principal) (new-share uint))
+     (let
+         (
+             (caller tx-sender)
+             (pool-info (unwrap! (map-get? revenue-pools { pool-id: pool-id }) ERR_NOT_FOUND))
+             (member-info (unwrap! (map-get? pool-members { pool-id: pool-id, artist: artist }) ERR_NOT_FOUND))
+             (old-share (get share_percentage member-info))
+             (total-shares (get total_shares pool-info))
+             (new-total-shares (+ (- total-shares old-share) new-share))
+         )
+         (asserts! (is-eq caller (get creator pool-info)) ERR_UNAUTHORIZED)
+         (asserts! (get active pool-info) ERR_NOT_FOUND)
+         (asserts! (<= new-share u10000) ERR_INVALID_PERCENTAGE)
+         (map-set pool-members
+             { pool-id: pool-id, artist: artist }
+             (merge member-info { share_percentage: new-share })
+         )
+         (map-set revenue-pools
+             { pool-id: pool-id }
+             (merge pool-info { total_shares: new-total-shares })
+         )
+         (ok true)
+     )
+ )
+ 
 (define-public (create-royalty-contract (beneficiary principal) (percentage uint))
     (let
         (
